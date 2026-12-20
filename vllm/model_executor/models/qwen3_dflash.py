@@ -12,7 +12,12 @@ from transformers import Qwen3Config
 
 from vllm import _custom_ops as ops
 from vllm.compilation.decorators import support_torch_compile
-from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config
+from vllm.config import (
+    CacheConfig,
+    VllmConfig,
+    get_current_vllm_config,
+    set_current_vllm_config,
+)
 from vllm.distributed import (
     get_tensor_model_parallel_world_size,
 )
@@ -612,6 +617,7 @@ class DFlashQwen3Model(nn.Module):
         vllm_config: VllmConfig,
         start_layer_id: int = 0,
         prefix: str = "",
+        build_embed_tokens: bool = True,
     ) -> None:
         super().__init__()
         # derived from the weights after loading, refilled in place on reloads
@@ -642,12 +648,16 @@ class DFlashQwen3Model(nn.Module):
         )
 
         current_vllm_config = get_current_vllm_config()
-
-        self.embed_tokens = VocabParallelEmbedding(
-            self.config.vocab_size,
-            self.config.hidden_size,
-            prefix=maybe_prefix(prefix, "embed_tokens"),
-        )
+        self._current_vllm_config = current_vllm_config
+        self._model_prefix = prefix
+        self._embed_prefix = maybe_prefix(prefix, "embed_tokens")
+        self.embed_tokens: VocabParallelEmbedding | None = None
+        if build_embed_tokens:
+            self.embed_tokens = VocabParallelEmbedding(
+                self.config.vocab_size,
+                self.config.hidden_size,
+                prefix=self._embed_prefix,
+            )
 
         # Masked query slots are fed to the draft as `mask_token_id`. Most DFlash
         # checkpoints will have the mask embedding in the vocabulary embedding table
@@ -697,7 +707,30 @@ class DFlashQwen3Model(nn.Module):
         if all(_is_mxfp8_linear(getattr(a, "qkv_proj", None)) for a in layers_attn):
             self._context_kv_proj = self._make_mxfp8_context_kv_proj(layers_attn)
 
+    def ensure_embed_tokens(self) -> VocabParallelEmbedding:
+        """Lazily build `embed_tokens` when a checkpoint provides its own table."""
+        if self.embed_tokens is None:
+            with (
+                set_current_vllm_config(
+                    self._current_vllm_config, prefix=self._model_prefix
+                ),
+                torch.device(self.mask_embedding.device),
+            ):
+                self.embed_tokens = VocabParallelEmbedding(
+                    self.config.vocab_size,
+                    self.config.hidden_size,
+                    params_dtype=self.mask_embedding.dtype,
+                    prefix=self._embed_prefix,
+                )
+        return self.embed_tokens
+
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+        if self.embed_tokens is None:
+            raise RuntimeError(
+                f"{type(self).__name__}.embed_tokens is not initialized; "
+                "share the target embeddings via load_dflash_model or load a "
+                "checkpoint that ships embed_tokens weights."
+            )
         # A shared target embedding may be wider (Ergo embeds in fp32).
         embeds = self.embed_tokens(input_ids).to(self.mask_embedding.dtype)
         if self.has_separate_mask_embedding and self.mask_token_id is not None:
@@ -1083,32 +1116,39 @@ class DFlashQwen3ForCausalLM(Qwen3ForCausalLM):
         nn.Module.__init__(self)
         speculative_config = vllm_config.speculative_config
         assert speculative_config is not None
+        self._vllm_config = vllm_config
+        self._current_vllm_config = get_current_vllm_config()
+        self._prefix = prefix
+        self._lm_head_prefix = maybe_prefix(prefix, "lm_head")
         self.draft_model_config = speculative_config.draft_model_config
         self.config = self.draft_model_config.hf_config
         if getattr(self.config, "draft_vocab_size", None) is None:
             self.config.draft_vocab_size = getattr(self.config, "vocab_size", None)
+        self.has_own_embed_tokens = bool(
+            getattr(self.config, "has_own_embed_tokens", False)
+        )
         target_layer_num = vllm_config.model_config.get_total_num_hidden_layers()
         self.model = self.model_cls(
             vllm_config=vllm_config,
             prefix=maybe_prefix(prefix, "model"),
             start_layer_id=target_layer_num,
+            build_embed_tokens=self.has_own_embed_tokens,
         )
 
-        logit_scale = getattr(self.config, "logit_scale", 1.0)
-        self.lm_head = ParallelLMHead(
-            self.config.draft_vocab_size,
-            self.config.hidden_size,
-            quant_config=(
-                get_draft_quant_config(vllm_config)
-                if getattr(self.config, "has_own_lm_head", False)
-                else None
-            ),
-            prefix=maybe_prefix(prefix, "lm_head"),
+        target_vocab_size = vllm_config.model_config.get_vocab_size()
+        # Only allocate the draft's own lm_head eagerly when configured or when
+        # a pruned vocabulary cannot reuse the target's head; checkpoints with
+        # unflagged own weights trigger lazy allocation in load_weights().
+        self.has_own_lm_head = bool(getattr(self.config, "has_own_lm_head", False)) or (
+            self.config.draft_vocab_size != target_vocab_size
         )
+        logit_scale = getattr(self.config, "logit_scale", 1.0)
+        self.lm_head: ParallelLMHead | None = None
+        if self.has_own_lm_head:
+            self.ensure_lm_head()
         self.logits_processor = LogitsProcessor(
             self.config.draft_vocab_size, scale=logit_scale
         )
-        target_vocab_size = vllm_config.model_config.get_vocab_size()
         if self.config.draft_vocab_size != target_vocab_size:
             self.draft_id_to_target_id = nn.Parameter(
                 torch.zeros(self.config.draft_vocab_size, dtype=torch.long),
@@ -1116,6 +1156,27 @@ class DFlashQwen3ForCausalLM(Qwen3ForCausalLM):
             )
         else:
             self.draft_id_to_target_id = None
+
+    def ensure_lm_head(self) -> ParallelLMHead:
+        """Lazily build `lm_head` when the draft does not share the target head."""
+        if self.lm_head is None:
+            quant_config = (
+                get_draft_quant_config(self._vllm_config)
+                if getattr(self.config, "has_own_lm_head", False)
+                else None
+            )
+            with (
+                set_current_vllm_config(self._current_vllm_config, prefix=self._prefix),
+                torch.device(self.model.mask_embedding.device),
+            ):
+                self.lm_head = ParallelLMHead(
+                    self.config.draft_vocab_size,
+                    self.config.hidden_size,
+                    params_dtype=self.model.mask_embedding.dtype,
+                    quant_config=quant_config,
+                    prefix=self._lm_head_prefix,
+                )
+        return self.lm_head
 
     def embed_input_ids(
         self,
@@ -1145,6 +1206,12 @@ class DFlashQwen3ForCausalLM(Qwen3ForCausalLM):
         self,
         hidden_states: torch.Tensor,
     ) -> torch.Tensor | None:
+        if self.lm_head is None:
+            raise RuntimeError(
+                f"{type(self).__name__}.lm_head is not initialized; share the "
+                "target lm_head via load_dflash_model or load a checkpoint that "
+                "ships lm_head weights."
+            )
         logits = self.logits_processor(self.lm_head, hidden_states)
         if self.draft_id_to_target_id is None:
             return logits
@@ -1203,6 +1270,7 @@ class DFlashQwen3ForCausalLM(Qwen3ForCausalLM):
         model_weights = {}
         includes_draft_id_mapping = False
         includes_embed_tokens = False
+        includes_lm_head = False
         for name, loaded_weight in weights:
             assert "mask_hidden" not in name, (
                 "DFlash embeds masked slots via mask_token_id (optionally "
@@ -1218,8 +1286,15 @@ class DFlashQwen3ForCausalLM(Qwen3ForCausalLM):
                 name = "model." + name
             if "embed_tokens" in name:
                 includes_embed_tokens = True
+            if "lm_head" in name:
+                includes_lm_head = True
             model_weights[name] = loaded_weight
             process_eagle_weight(self, name)
+
+        if includes_embed_tokens:
+            self.model.ensure_embed_tokens()
+        if includes_lm_head:
+            self.ensure_lm_head()
 
         # Route the separately-trained mask embedding (if shipped) through the
         # standard weight loader alongside the rest of the draft weights.

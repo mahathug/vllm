@@ -1099,3 +1099,105 @@ def test_dflash2_candidate_walk_matches_dense_step_loop_on_cuda(deduplicate_cont
         ),
     ):
         torch.testing.assert_close(actual[valid], expected[valid], rtol=0, atol=0)
+
+
+def _dflash_minimal_checkpoint(hidden: int, heads: int, kv_heads: int, head_dim: int):
+    ffn = 128
+    return {
+        "fc.weight": torch.randn(hidden, 2 * hidden),
+        "hidden_norm.weight": torch.randn(hidden),
+        "norm.weight": torch.randn(hidden),
+        "layers.0.input_layernorm.weight": torch.randn(hidden),
+        "layers.0.post_attention_layernorm.weight": torch.randn(hidden),
+        "layers.0.self_attn.q_proj.weight": torch.randn(heads * head_dim, hidden),
+        "layers.0.self_attn.k_proj.weight": torch.randn(kv_heads * head_dim, hidden),
+        "layers.0.self_attn.v_proj.weight": torch.randn(kv_heads * head_dim, hidden),
+        "layers.0.self_attn.o_proj.weight": torch.randn(hidden, heads * head_dim),
+        "layers.0.self_attn.q_norm.weight": torch.randn(head_dim),
+        "layers.0.self_attn.k_norm.weight": torch.randn(head_dim),
+        "layers.0.mlp.gate_proj.weight": torch.randn(ffn, hidden),
+        "layers.0.mlp.up_proj.weight": torch.randn(ffn, hidden),
+        "layers.0.mlp.down_proj.weight": torch.randn(hidden, ffn),
+    }
+
+
+@pytest.mark.skip_global_cleanup
+def test_dflash_skips_shared_embed_and_lm_head_until_needed(monkeypatch, tmp_path):
+    """DFlashQwen3ForCausalLM avoids eager full-vocab allocation when weights
+    are shared, while still lazily allocating if a checkpoint ships its own."""
+    from vllm.config import set_current_vllm_config
+    from vllm.model_executor.models.qwen3_dflash import DFlashQwen3ForCausalLM
+
+    hidden, vocab, heads, kv_heads, head_dim = 64, 128, 4, 2, 16
+    hf_config = SimpleNamespace(
+        vocab_size=vocab,
+        hidden_size=hidden,
+        num_hidden_layers=1,
+        num_attention_heads=heads,
+        num_key_value_heads=kv_heads,
+        head_dim=head_dim,
+        max_position_embeddings=2048,
+        rms_norm_eps=1e-6,
+        rope_parameters={"rope_type": "default", "rope_theta": 10000.0},
+        intermediate_size=128,
+        hidden_act="silu",
+        dflash_config={"mask_token_id": 99, "target_layer_ids": [0, 1]},
+    )
+
+    # 1. Shared checkpoint: neither embed_tokens nor lm_head is allocated.
+    current_config, vllm_config = _mock_draft_configs(monkeypatch, hf_config)
+    vllm_config.speculative_config.draft_model_config.model = str(tmp_path)
+    vllm_config.speculative_config.draft_model_config.revision = None
+    with set_current_vllm_config(current_config):
+        shared_model = DFlashQwen3ForCausalLM(vllm_config=vllm_config)
+    assert shared_model.model.embed_tokens is None
+    assert shared_model.lm_head is None
+    assert shared_model.has_own_embed_tokens is False
+    assert shared_model.has_own_lm_head is False
+
+    torch.manual_seed(0)
+    shared_ckpt = _dflash_minimal_checkpoint(hidden, heads, kv_heads, head_dim)
+    shared_model.load_weights(iter(shared_ckpt.items()))
+    assert shared_model.model.embed_tokens is None
+    assert shared_model.lm_head is None
+    assert shared_model.has_own_embed_tokens is False
+    assert shared_model.has_own_lm_head is False
+
+    from vllm.v1.worker.gpu.spec_decode.eagle.utils import maybe_share_target_embed
+
+    target_embed = torch.nn.Embedding(vocab, hidden)
+    target_inner = SimpleNamespace(embed_tokens=target_embed)
+    maybe_share_target_embed(shared_model, shared_model.model, target_inner)
+    assert shared_model.model.embed_tokens is target_embed
+
+    # 2. Unflagged own weights: load_weights allocates them lazily and loads them.
+    current_config, vllm_config = _mock_draft_configs(monkeypatch, hf_config)
+    vllm_config.speculative_config.draft_model_config.model = str(tmp_path)
+    vllm_config.speculative_config.draft_model_config.revision = None
+    with set_current_vllm_config(current_config):
+        own_model = DFlashQwen3ForCausalLM(vllm_config=vllm_config)
+    assert own_model.model.embed_tokens is None
+    assert own_model.lm_head is None
+
+    own_ckpt = _dflash_minimal_checkpoint(hidden, heads, kv_heads, head_dim)
+    own_ckpt["embed_tokens.weight"] = torch.randn(vocab, hidden)
+    own_ckpt["lm_head.weight"] = torch.randn(vocab, hidden)
+    own_model.load_weights(iter(own_ckpt.items()))
+    assert own_model.has_own_embed_tokens is True
+    assert own_model.has_own_lm_head is True
+    assert own_model.model.embed_tokens is not None
+    assert own_model.lm_head is not None
+    torch.testing.assert_close(
+        own_model.model.embed_tokens.weight, own_ckpt["embed_tokens.weight"]
+    )
+    torch.testing.assert_close(own_model.lm_head.weight, own_ckpt["lm_head.weight"])
+
+    # 3. Pruned draft vocab: lm_head is allocated eagerly even without config flag.
+    pruned_cfg = SimpleNamespace(**(vars(hf_config) | {"draft_vocab_size": 64}))
+    current_config, vllm_config = _mock_draft_configs(monkeypatch, pruned_cfg)
+    vllm_config.model_config.get_vocab_size = lambda: vocab
+    with set_current_vllm_config(current_config):
+        pruned_model = DFlashQwen3ForCausalLM(vllm_config=vllm_config)
+    assert pruned_model.model.embed_tokens is None
+    assert pruned_model.lm_head is not None
+    assert pruned_model.has_own_lm_head is True
